@@ -28,8 +28,12 @@
  */
 struct IMUData
 {
-    /** The period at which IMU data is being pulled from the sensor. */
+    /** Time of this sample in seconds, from CLOCK_MONOTONIC (the same clock should be used for camera frames). */
+    double mTimestamp;
+    /** Measured time since the previous sample in seconds (the nominal period for the first sample). */
     float mUpdatePeriod;
+    /** False if the last read from the sensor failed; the other fields then hold the previous sample. */
+    bool mValid;
     /** The temperature in Celsius degrees. */
     float mTemp;
     /** Raw angular rate from gyroscope in rad/s. */
@@ -46,7 +50,7 @@ struct IMUData
     /**
      * Basic constructor which initialises all variables with default values.
      */
-    IMUData() : mUpdatePeriod(0.0f), mTemp(0.0f)
+    IMUData() : mTimestamp(0.0), mUpdatePeriod(0.0f), mValid(false), mTemp(0.0f)
     {
         mGyro[0] = mGyro[1] = mGyro[2] = 0.0f;
         mAcc[0] = mAcc[1] = mAcc[2] = 0.0f;

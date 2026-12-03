@@ -26,7 +26,7 @@
 #include "imu_data.h"
 
 /**
- * Fast inverse square root algorithm from http://en.wikipedia.org/wiki/Fast_inverse_square_root
+ * Inverse square root, 1 / sqrt(x).
  *  @param x input data
  *  @return the result
  */
