@@ -27,17 +27,13 @@
 static const float RAD_TO_DEG = 180.0f / M_PI;
 
 //---------------------------------------------------------------------------------------------------
-// Fast inverse square-root
-// See: http://en.wikipedia.org/wiki/Fast_inverse_square_root
+// Inverse square-root.
+// The classic bit trick read the float through a 'long', which is 64 bits on aarch64: it read past
+// the variable and returned negative values with optimisation on. On the Cortex-A57 a plain
+// sqrtf + division is fast and exact.
 float invSqrt(const float x)
 {
-    float halfx = 0.5f * x;
-    float y = x;
-    long i = *(long*)&y;
-    i = 0x5f3759df - (i>>1);
-    y = *(float*)&i;
-    y = y * (1.5f - (halfx * y * y));
-    return y;
+    return 1.0f / sqrtf(x);
 }
 
 void quatToAngles(IMUData& data)

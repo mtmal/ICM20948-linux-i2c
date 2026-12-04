@@ -20,6 +20,7 @@
 // SOFTWARE.
 ////////////////////////////////////////////////////////////////////////////////
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #ifdef LOG
@@ -194,7 +195,7 @@ void sleepMS(const short miliseconds)
 } /* End of anonymous namespace */
 
 ICM20948::ICM20948() : mCurrentBank(BANK_UNDEFINED), mConfig(),
-    mGyroScale(0.0f), mAccScale(0.0f)
+    mGyroScale(0.0f), mAccScale(0.0f), mNominalPeriod(0.0f)
 {
 }
 
@@ -212,7 +213,9 @@ bool ICM20948::initialise(const Config& config)
     }
 
     mConfig = config;
-    mData.mUpdatePeriod = 1.0f / mConfig.mFramerate;
+    mNominalPeriod = 1.0f / mConfig.mFramerate;
+    mData = IMUData();
+    mData.mUpdatePeriod = mNominalPeriod;
 
     if (mI2C.openSerialPort(mConfig.mDevice))
     {
@@ -221,13 +224,8 @@ bool ICM20948::initialise(const Config& config)
         if (REG_VAL_WIA == deviceID)
         {
             /* Reset all IMU configuration. */
+            /* Reset all IMU configuration. This also enables the I2C master for the magnetometer. */
             reset();
-
-            setBank(BANK_3);
-            /* Reset I2C master clock. */
-            mI2C.writeByte(I2C_ADD_ICM20948, REG_ADD_I2C_MST_CTRL, 0);
-
-            configureMasterI2C();
 
             if (mConfig.mTemp.mEnabled)
             {
@@ -266,11 +264,32 @@ bool ICM20948::initialise(const Config& config)
 
 const IMUData& ICM20948::imuDataGet()
 {
-    bool magEnabled = mConfig.mMagEnabled;
+    bool magValid = mConfig.mMagEnabled;
     int16_t s16Gyro[3], s16Accel[3], s16Magn[3];
     int16_t temperature;
+    struct timespec now;
+    double timestamp;
 
-    magEnabled &= readAllRawDAta(s16Gyro, s16Accel, s16Magn, temperature);
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    timestamp = static_cast<double>(now.tv_sec) + static_cast<double>(now.tv_nsec) * 1e-9;
+
+    if (!readAllRawDAta(s16Gyro, s16Accel, s16Magn, temperature, magValid))
+    {
+        /* Keep the previous sample, but tell the caller it is stale. */
+        mData.mValid = false;
+        return mData;
+    }
+    magValid &= mConfig.mMagEnabled;
+
+    /* Measured period, so the AHRS integrates over the real interval. Clamp it, so a stall
+     * (e.g. the caller was descheduled) does not produce a huge rotation step. */
+    if (mData.mTimestamp > 0.0)
+    {
+        mData.mUpdatePeriod = std::min(static_cast<float>(timestamp - mData.mTimestamp), 5.0f * mNominalPeriod);
+    }
+    mData.mTimestamp = timestamp;
+    mData.mValid = true;
+
     mData.mGyro[0] = static_cast<float>(s16Gyro[0]) * mGyroScale * DEG_TO_RAD;
     mData.mGyro[1] = static_cast<float>(s16Gyro[1]) * mGyroScale * DEG_TO_RAD;
     mData.mGyro[2] = static_cast<float>(s16Gyro[2]) * mGyroScale * DEG_TO_RAD;
@@ -282,28 +301,36 @@ const IMUData& ICM20948::imuDataGet()
     mData.mMag[0]  = static_cast<float>(s16Magn[0]) * MAG_SCALE;
     mData.mMag[1]  = static_cast<float>(s16Magn[1]) * MAG_SCALE;
     mData.mMag[2]  = static_cast<float>(s16Magn[2]) * MAG_SCALE;
+    /* An all-zero magnetometer vector cannot be normalised (NaN), so fall back to IMU-only fusion. */
+    magValid &= (s16Magn[0] != 0 || s16Magn[1] != 0 || s16Magn[2] != 0);
 
     mData.mTemp = (static_cast<float>(temperature - 21) / 333.87f) + 21.0f;
 
-    switch (mConfig.mAHRS)
+    if (NONE != mConfig.mAHRS)
     {
-        case NONE:
-            break;
-        case SIMPLE:
-            SimpleAHRSupdate(mData);
-          break;
-        case MADGWICK:
-            /* Fall-through to the default case. */
-        default:
-            if (magEnabled)
-            {
-                MadgwickAHRSupdate(mData);
-            }
-            else
-            {
-                MadgwickAHRSupdateIMU(mData);
-            }
-          break;
+        /* The AHRS functions normalise (and SimpleAHRS bias-corrects) the vectors in place. Run
+         * them on a copy, so mGyro, mAcc and mMag keep their physical units for the caller. */
+        IMUData fusion = mData;
+        switch (mConfig.mAHRS)
+        {
+            case SIMPLE:
+                SimpleAHRSupdate(fusion);
+                break;
+            case MADGWICK:
+                /* Fall-through to the default case. */
+            default:
+                if (magValid)
+                {
+                    MadgwickAHRSupdate(fusion);
+                }
+                else
+                {
+                    MadgwickAHRSupdateIMU(fusion);
+                }
+                break;
+        }
+        std::copy(fusion.mQuat, fusion.mQuat + 4, mData.mQuat);
+        std::copy(fusion.mAngles, fusion.mAngles + 3, mData.mAngles);
     }
 
     return mData;
@@ -365,12 +392,10 @@ void ICM20948::reset() const
 {
     uint8_t sensorsFlag = REG_VAL_SENSORS_ON;
 
-    magI2CWrite(REG_ADD_MAG_CNTL2, 0x00);
-    sleepMS(100);
-
     setBank(BANK_0);
-    /* Reset all settings on master device  */
+    /* Reset all settings on master device. The reset also selects bank 0. */
     mI2C.writeByte(I2C_ADD_ICM20948, REG_ADD_PWR_MGMT_1, REG_VAL_ALL_RGE_RESET);
+    mCurrentBank = BANK_0;
 
     sleepMS(10);
     /* Enable optimal on-board timer and configure temperature sensor */
@@ -388,8 +413,14 @@ void ICM20948::reset() const
     mI2C.writeByte(I2C_ADD_ICM20948, REG_ADD_PWR_MGMT_2, sensorsFlag);
     sleepMS(10);
 
-    /* Reset all settings on magnetometer.
-     * NOTE: this will log error as the value is immediately changed back to 0 by the sensor itself.  */
+    /* The device reset cleared USER_CTRL, so enable the I2C master before talking to the magnetometer. */
+    setBank(BANK_3);
+    mI2C.writeByte(I2C_ADD_ICM20948, REG_ADD_I2C_MST_CTRL, 0);
+    configureMasterI2C();
+
+    /* Power down, then soft-reset the magnetometer (it is a separate die and survives the reset above).
+     * NOTE: the read-back of CNTL3 logs a mismatch, as the sensor clears the reset bit itself. */
+    magI2CWrite(REG_ADD_MAG_CNTL2, REG_VAL_MAG_MODE_PD);
     magI2CWrite(REG_ADD_MAG_CNTL3, REG_VAL_MAG_RESET);
     sleepMS(100);
 }
@@ -397,7 +428,8 @@ void ICM20948::reset() const
 void ICM20948::configureGyro()
 {
     uint8_t sampleRateDivisor = mConfig.mGyro.mSampleRateDivisor;
-    mGyroScale = static_cast<float>((mConfig.mGyro.mRange + 1) * 250) / 32768;
+    /* Full scale is 250, 500, 1000 or 2000 dps for ranges 0..3. */
+    mGyroScale = static_cast<float>(250 << mConfig.mGyro.mRange) / 32768;
 
     switch (mConfig.mGyro.mAveraging)
     {
@@ -567,12 +599,12 @@ bool ICM20948::readRawMag(int16_t mag[3]) const
 {
     uint8_t u8Buf[MAG_DATA_LEN];
     setBank(BANK_0);
-    mI2C.readNBytes(I2C_ADD_ICM20948, REG_ADD_EXT_SENS_DATA_00, MAG_DATA_LEN, u8Buf);
+    bool ok = mI2C.readNBytes(I2C_ADD_ICM20948, REG_ADD_EXT_SENS_DATA_00, MAG_DATA_LEN, u8Buf);
     mag[0] =  static_cast<int16_t>((u8Buf[1] << 8) | u8Buf[0]);
     mag[1] =-(static_cast<int16_t>((u8Buf[3] << 8) | u8Buf[2]));
     mag[2] =-(static_cast<int16_t>((u8Buf[5] << 8) | u8Buf[4]));
-    /* Check if there was an overflow. */
-    return (u8Buf[7] & 0x08);
+    /* Valid if the read worked and there was no magnetic overflow (HOFL bit in ST2). */
+    return ok && !(u8Buf[7] & 0x08);
 }
 
 int16_t ICM20948::readRawTemp() const
@@ -583,10 +615,14 @@ int16_t ICM20948::readRawTemp() const
     return (static_cast<int16_t>(u8Buf[0]) << 8) | static_cast<int16_t>(u8Buf[1]);
 }
 
-bool ICM20948::readAllRawDAta(int16_t gyro[3], int16_t acc[3], int16_t mag[3], int16_t& temp)
+bool ICM20948::readAllRawDAta(int16_t gyro[3], int16_t acc[3], int16_t mag[3], int16_t& temp, bool& magValid)
 {
     setBank(BANK_0);
-    mI2C.readNBytes(I2C_ADD_ICM20948, REG_ADD_ACCEL_XOUT_H, IMU_DATA_LEN, mRawDataBuf);
+    if (!mI2C.readNBytes(I2C_ADD_ICM20948, REG_ADD_ACCEL_XOUT_H, IMU_DATA_LEN, mRawDataBuf))
+    {
+        magValid = false;
+        return false;
+    }
 
     /* Parse accelerometer data */
     acc[0]  =  static_cast<int16_t>((mRawDataBuf[ 0] << 8) | mRawDataBuf[ 1]);
@@ -606,7 +642,9 @@ bool ICM20948::readAllRawDAta(int16_t gyro[3], int16_t acc[3], int16_t mag[3], i
     mag[1]  =-(static_cast<int16_t>((mRawDataBuf[17] << 8) | mRawDataBuf[16]));
     mag[2]  =-(static_cast<int16_t>((mRawDataBuf[19] << 8) | mRawDataBuf[18]));
 
-    return !(mRawDataBuf[21] & 0x08);
+    /* Magnetometer valid if there was no magnetic overflow (HOFL bit in ST2). */
+    magValid = !(mRawDataBuf[21] & 0x08);
+    return true;
 }
 
 bool ICM20948::checkMag() const

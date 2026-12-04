@@ -281,7 +281,7 @@ private:
     /**
      * Reads raw magnetometer data.
      *  @param[out] mag the raw magnetometer data for all three axes.
-     *  @return the flag indicating magnetometer overflow.
+     *  @return true if the read worked and there was no magnetometer overflow.
      */
     bool readRawMag(int16_t mag[3]) const;
 
@@ -296,9 +296,10 @@ private:
      *  @param[out] acc the raw acceleration data for all three axes.
      *  @param[out] mag the raw magnetometer data for all three axes.
      *  @param[out] temp the raw temperature data.
-     *  @return the flag indicating magnetometer overflow.
+     *  @param[out] magValid true if there was no magnetometer overflow.
+     *  @return true if the I2C read succeeded.
      */
-    bool readAllRawDAta(int16_t gyro[3], int16_t acc[3], int16_t mag[3], int16_t& temp);
+    bool readAllRawDAta(int16_t gyro[3], int16_t acc[3], int16_t mag[3], int16_t& temp, bool& magValid);
 
     /**
      *  @return true if magnetometer was detected.
@@ -330,6 +331,8 @@ private:
     float mAccScale;
     /** Processed IMU data. */
     IMUData mData;
+    /** Nominal sampling period from the configured framerate, in seconds. */
+    float mNominalPeriod;
     /** Preallocated buffer for raw IMU data. */
     uint8_t mRawDataBuf[22];
     /** Class for controlling I2C communication. */
